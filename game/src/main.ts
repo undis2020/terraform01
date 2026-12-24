@@ -1,0 +1,320 @@
+import { loadAssets } from './assets.js';
+import { BUILDING_BY_ID, CELL, HOURS_PER_SECOND } from './config.js';
+import { hitBuilding, hitResident, render, WORLD, type Ghost, type View } from './render.js';
+import { connectCloud, deserialize, loadLocal, saveCloud, saveLocal, serialize, clearLocal, type SaveBlob } from './save.js';
+import { canPlace, place, step, toggleDig } from './sim.js';
+import { day, newGame, type GameState } from './state.js';
+import { HELP_HTML, initUi, modal, refreshBar, refreshInfo, refreshTop, toast, type Mode, type UiState } from './ui.js';
+
+type Hot = { snapshot(f: () => unknown): void; ready(f: (d: unknown) => void): void; data?: unknown };
+const hot = (window as unknown as { claude?: { hot?: Hot } }).claude?.hot;
+
+let s: GameState;
+let loadedAt = 0;          // 이 기기에서 불러온 저장의 시각
+const ui: UiState = { mode: { kind: 'select' }, tab: null, selected: null, grid: false, guide: false };
+const cam = { x: 0, y: 0, zoom: 1 };
+let ghost: Ghost = null;
+let pending: { def: string; row: number; col: number } | null = null; // 터치 설치 확인 대기
+let logSeen = 0;
+
+const cv = document.getElementById('cv') as HTMLCanvasElement;
+const ctx = cv.getContext('2d')!;
+
+function resize() {
+  const dpr = devicePixelRatio || 1;
+  cv.width = Math.round(innerWidth * dpr);
+  cv.height = Math.round(innerHeight * dpr);
+  clampCam();
+}
+
+// ───────────────────────── 카메라 ─────────────────────────
+const minZoom = () => Math.max(0.35, Math.min(innerWidth / (WORLD.W + 40), innerHeight / (WORLD.BOTTOM - WORLD.TOP + 200)));
+function clampCam() {
+  cam.zoom = Math.max(minZoom(), Math.min(3, cam.zoom));
+  const vw = innerWidth / cam.zoom, vh = innerHeight / cam.zoom;
+  const x0 = -60, x1 = WORLD.W + 60 - vw;
+  cam.x = x1 < x0 ? (WORLD.W - vw) / 2 : Math.max(x0, Math.min(x1, cam.x));
+  const y0 = WORLD.TOP - 260, y1 = WORLD.BOTTOM + 120 - vh;
+  cam.y = y1 < y0 ? (y0 + y1) / 2 : Math.max(y0, Math.min(y1, cam.y));
+}
+function focusStart() {
+  cam.zoom = Math.max(minZoom(), Math.min(2, innerWidth / (16 * CELL)));
+  const vw = innerWidth / cam.zoom, vh = innerHeight / cam.zoom;
+  cam.x = 10 * CELL - vw / 2;
+  cam.y = 0 - vh * 0.42;
+  clampCam();
+}
+const toWorld = (sx: number, sy: number) => ({ x: sx / cam.zoom + cam.x, y: sy / cam.zoom + cam.y });
+function zoomAt(sx: number, sy: number, f: number) {
+  const w = toWorld(sx, sy);
+  cam.zoom *= f; clampCam();
+  cam.x = w.x - sx / cam.zoom; cam.y = w.y - sy / cam.zoom; clampCam();
+}
+
+// ───────────────────────── 모드 ─────────────────────────
+function setMode(m: Mode) {
+  ui.mode = m; ghost = null; pending = null;
+  document.getElementById('confirm')!.hidden = true;
+  if (m.kind === 'dig') toast('끌어서 굴착 범위를 고르세요. 이미 고른 칸에서 시작하면 취소됩니다.');
+  if (m.kind === 'build') toast(`${BUILDING_BY_ID[m.def].name}: 놓을 곳을 누르세요${m.def === 'elevator' ? ' (세로로 끌면 여러 칸)' : ''}. 그만두려면 👆선택`);
+  refreshBar(s, ui);
+}
+
+function anchorFor(def: string, wx: number, wy: number) {
+  const d = BUILDING_BY_ID[def];
+  const col = Math.floor(wx / CELL) - Math.floor((d.w - 1) / 2);
+  if (d.zone === 'surface') return { row: -d.h, col };
+  // 파낸 공간을 누르면 바닥까지 내려서 놓는다 (방 어디를 눌러도 바닥에 붙음)
+  let bottom = Math.floor(wy / CELL);
+  const cc = Math.floor(wx / CELL);
+  if (d.id !== 'elevator' && s.cells[bottom]?.[cc]?.type === 'dug') {
+    while (s.cells[bottom + 1]?.[cc]?.type === 'dug') bottom++;
+  }
+  return { row: bottom - (d.h - 1), col };
+}
+
+function tryPlace(def: string, row: number, col: number) {
+  const r = place(s, def, row, col);
+  if (!r.ok) { toast(r.reason, 'warn'); return false; }
+  refreshBar(s, ui);
+  dirty = true;
+  return true;
+}
+
+function showConfirm() {
+  const box = document.getElementById('confirm')!;
+  if (!pending) { box.hidden = true; return; }
+  const c = canPlace(s, pending.def, pending.row, pending.col);
+  document.getElementById('confirmText')!.textContent = c.ok ? `${BUILDING_BY_ID[pending.def].name} 여기에 지을까요?` : c.reason;
+  (document.getElementById('confirmOk') as HTMLButtonElement).disabled = !c.ok;
+  box.hidden = false;
+}
+document.getElementById('confirmOk')!.addEventListener('click', () => {
+  if (pending && tryPlace(pending.def, pending.row, pending.col)) { pending = null; ghost = null; showConfirm(); }
+});
+document.getElementById('confirmNo')!.addEventListener('click', () => { pending = null; ghost = null; showConfirm(); });
+
+function tap(sx: number, sy: number, touch: boolean) {
+  const w = toWorld(sx, sy);
+  if (ui.mode.kind === 'build') {
+    const a = anchorFor(ui.mode.def, w.x, w.y);
+    if (touch) {
+      if (pending && pending.row === a.row && pending.col === a.col && canPlace(s, pending.def, a.row, a.col).ok) {
+        if (tryPlace(pending.def, a.row, a.col)) { pending = null; ghost = null; }
+      } else {
+        pending = { def: ui.mode.def, ...a };
+        ghost = { kind: 'build', def: ui.mode.def, ...a };
+      }
+      showConfirm();
+    } else tryPlace(ui.mode.def, a.row, a.col);
+    return;
+  }
+  if (ui.mode.kind === 'dig') {
+    const row = Math.floor(w.y / CELL), col = Math.floor(w.x / CELL);
+    const planned = s.jobs.some(j => j.kind === 'dig' && j.row === row && j.col === col);
+    toggleDig(s, row, col, planned ? 'remove' : 'add');
+    dirty = true;
+    return;
+  }
+  const r = hitResident(s, w.x, w.y);
+  if (r) ui.selected = { type: 'r', id: r.id };
+  else {
+    const b = hitBuilding(s, w.x, w.y);
+    ui.selected = b ? { type: 'b', id: b.id } : null;
+  }
+  refreshInfo(s, ui);
+}
+
+function applyRect(g: Extract<Ghost, { kind: 'rect' }>) {
+  const r0 = Math.max(0, Math.min(g.r0, g.r1)), r1 = Math.max(g.r0, g.r1);
+  const c0 = Math.max(0, Math.min(g.c0, g.c1)), c1 = Math.max(g.c0, g.c1);
+  if (ui.mode.kind === 'build') {
+    let n = 0, why = '';
+    for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) {
+      const res = place(s, ui.mode.def, r, c);
+      if (res.ok) n++; else why = res.reason;
+    }
+    if (n) toast(`승강기 ${n}칸 공사 예약`, 'good'); else if (why) toast(why, 'warn');
+    refreshBar(s, ui); dirty = true;
+    return;
+  }
+  for (let r = r0; r <= r1; r++) for (let c = c0; c <= c1; c++) toggleDig(s, r, c, g.remove ? 'remove' : 'add');
+  dirty = true;
+}
+
+// ───────────────────────── 입력 ─────────────────────────
+const ptrs = new Map<number, { x: number; y: number }>();
+let press: { x: number; y: number; moved: boolean; pan: boolean; type: string } | null = null;
+let pinch: { d: number; mx: number; my: number } | null = null;
+
+cv.addEventListener('pointerdown', e => {
+  cv.setPointerCapture(e.pointerId);
+  ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (ptrs.size === 2) {
+    const [a, b] = [...ptrs.values()];
+    pinch = { d: Math.hypot(a.x - b.x, a.y - b.y), mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2 };
+    press = null;
+    if (ghost?.kind === 'rect') ghost = null;
+    return;
+  }
+  const painting = ui.mode.kind === 'dig' || (ui.mode.kind === 'build' && ui.mode.def === 'elevator');
+  press = { x: e.clientX, y: e.clientY, moved: false, pan: e.button === 1 || e.button === 2 || !painting, type: e.pointerType };
+});
+cv.addEventListener('pointermove', e => {
+  const p = ptrs.get(e.pointerId);
+  if (pinch && ptrs.size >= 2 && p) {
+    p.x = e.clientX; p.y = e.clientY;
+    const [a, b] = [...ptrs.values()];
+    const d = Math.hypot(a.x - b.x, a.y - b.y), mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+    cam.x -= (mx - pinch.mx) / cam.zoom; cam.y -= (my - pinch.my) / cam.zoom; clampCam();
+    if (pinch.d > 10) zoomAt(mx, my, d / pinch.d);
+    pinch = { d, mx, my };
+    return;
+  }
+  if (press && p) {
+    const dx = e.clientX - p.x, dy = e.clientY - p.y;
+    if (!press.moved && Math.hypot(e.clientX - press.x, e.clientY - press.y) > 6) press.moved = true;
+    if (press.moved) {
+      if (press.pan) { cam.x -= dx / cam.zoom; cam.y -= dy / cam.zoom; clampCam(); }
+      else {
+        const a = toWorld(press.x, press.y), b = toWorld(e.clientX, e.clientY);
+        const r0 = Math.floor(a.y / CELL), c0 = Math.floor(a.x / CELL);
+        const remove = ui.mode.kind === 'dig' && s.jobs.some(j => j.kind === 'dig' && j.row === r0 && j.col === c0);
+        ghost = { kind: 'rect', r0, c0, r1: Math.floor(b.y / CELL), c1: Math.floor(b.x / CELL), remove };
+      }
+    }
+    p.x = e.clientX; p.y = e.clientY;
+  }
+  if (!press && e.pointerType === 'mouse' && ui.mode.kind === 'build') {
+    const w = toWorld(e.clientX, e.clientY);
+    ghost = { kind: 'build', def: ui.mode.def, ...anchorFor(ui.mode.def, w.x, w.y) };
+  }
+});
+const up = (e: PointerEvent) => {
+  ptrs.delete(e.pointerId);
+  if (pinch) { if (ptrs.size < 2) pinch = null; press = null; return; }
+  if (!press) return;
+  if (!press.moved && e.button !== 2) tap(e.clientX, e.clientY, press.type !== 'mouse');
+  else if (ghost?.kind === 'rect') { applyRect(ghost); ghost = null; }
+  press = null;
+};
+cv.addEventListener('pointerup', up);
+cv.addEventListener('pointercancel', e => { ptrs.delete(e.pointerId); press = null; pinch = null; if (ghost?.kind === 'rect') ghost = null; });
+cv.addEventListener('contextmenu', e => { e.preventDefault(); if (ui.mode.kind !== 'select') setMode({ kind: 'select' }); });
+cv.addEventListener('wheel', e => { e.preventDefault(); zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.0015)); }, { passive: false });
+document.addEventListener('gesturestart', e => e.preventDefault());
+
+let prevSpeed = 1;
+function setSpeed(v: number) {
+  if (v === 0 && s.speed !== 0) prevSpeed = s.speed;
+  s.speed = v;
+  refreshTop(s);
+}
+addEventListener('keydown', e => {
+  if (e.target instanceof HTMLInputElement) return;
+  const k = e.key.toLowerCase();
+  if (k === ' ') { e.preventDefault(); setSpeed(s.speed === 0 ? prevSpeed : 0); }
+  if (k === '1') setSpeed(1);
+  if (k === '2') setSpeed(2);
+  if (k === '3') setSpeed(4);
+  if (k === 'escape') { ui.tab = null; setMode({ kind: 'select' }); }
+  if (k === 'g') ui.grid = !ui.grid;
+  const pan = 40 / cam.zoom;
+  if (k === 'arrowleft' || k === 'a') cam.x -= pan;
+  if (k === 'arrowright' || k === 'd') cam.x += pan;
+  if (k === 'arrowup' || k === 'w') cam.y -= pan;
+  if (k === 'arrowdown' || k === 's') cam.y += pan;
+  clampCam();
+});
+
+// ───────────────────────── 저장 ─────────────────────────
+let dirty = false;
+let lastLocal = 0, lastCloud = 0, lastBlob: SaveBlob | null = null;
+function save(force = false) {
+  const now = performance.now();
+  if (force || now - lastLocal > 8000) { lastBlob = saveLocal(s); lastLocal = now; dirty = true; }
+  if (lastBlob && dirty && (force || now - lastCloud > 30000)) { saveCloud(lastBlob); lastCloud = now; dirty = false; }
+}
+addEventListener('pagehide', () => save(true));
+document.addEventListener('visibilitychange', () => { if (document.hidden) save(true); });
+
+function startNew() {
+  s = newGame();
+  clearLocal();
+  ui.selected = null; ui.tab = null; ui.mode = { kind: 'select' };
+  logSeen = s.log.length;
+  for (const l of s.log) toast(l.text, l.tone);
+  focusStart();
+  refreshBar(s, ui); refreshInfo(s, ui);
+  overShown = false;
+  loadedAt = Date.now();
+  save(true);
+}
+
+// ───────────────────────── 루프 ─────────────────────────
+let last = performance.now(), uiTick = 0, overShown = false;
+function frame(now: number) {
+  const dtReal = Math.min(0.1, (now - last) / 1000);
+  last = now;
+  let gdt = dtReal * HOURS_PER_SECOND * s.speed;
+  while (gdt > 0) { const d = Math.min(0.02, gdt); step(s, d); gdt -= d; }
+
+  const view: View = { cam, ghost, grid: ui.grid || ui.mode.kind !== 'select', guide: ui.guide, selected: ui.selected };
+  render(ctx, s, view, now / 1000);
+
+  uiTick += dtReal;
+  if (uiTick > 0.2) {
+    uiTick = 0;
+    refreshTop(s); refreshInfo(s, ui);
+    if (ui.tab) refreshDrawerCosts();
+    while (logSeen < s.log.length) { const l = s.log[logSeen++]; toast(l.text, l.tone); }
+    if (logSeen > s.log.length) logSeen = s.log.length;
+    if (s.speed > 0) save();
+    if (s.gameOver && !overShown) {
+      overShown = true;
+      modal(`<h2>기지가 침묵했습니다</h2><p>${day(s.time)}일차에 마지막 개척민을 잃었습니다.</p>
+        <div class="modal-col"><button class="modal-btn primary" id="again">다시 시작</button></div>`,
+        box => box.querySelector('#again')!.addEventListener('click', () => { startNew(); document.getElementById('modal')!.hidden = true; }));
+    }
+  }
+  requestAnimationFrame(frame);
+}
+let lastMat = -1;
+function refreshDrawerCosts() {
+  const m = Math.floor(s.res.materials) + Math.floor(s.res.research) * 1000;
+  if (m !== lastMat) { lastMat = m; refreshBar(s, ui); }
+}
+
+// ───────────────────────── 시작 ─────────────────────────
+function boot(data: unknown) {
+  const snap = (data as { save?: string } | null)?.save;
+  const local = loadLocal();
+  s = (snap && deserialize(snap)) || (local && deserialize(local.data)) || newGame();
+  loadedAt = local?.savedAt ?? 0;
+  logSeen = s.log.length;
+  hot?.snapshot(() => ({ save: serialize(s) }));
+  initUi(() => s, ui, { setMode, setSpeed, newGame: startNew, changed: () => { dirty = true; } });
+  resize();
+  addEventListener('resize', resize);
+  focusStart();
+  refreshBar(s, ui); refreshTop(s);
+  loadAssets();
+  let seen = false;
+  try { seen = !!localStorage.getItem('outpost-help'); localStorage.setItem('outpost-help', '1'); } catch { /* 무시 */ }
+  if (!seen && !local) modal(HELP_HTML);
+  else toast(`${day(s.time)}일차 기지로 돌아왔어요.`, 'good');
+  requestAnimationFrame(frame);
+
+  // 다른 기기에서 더 나중에 저장한 진행이 있으면 불러온다
+  connectCloud().then(cloud => {
+    if (!cloud || cloud.savedAt <= loadedAt + 1000) return;
+    const cs = deserialize(cloud.data);
+    if (!cs) return;
+    s = cs; logSeen = s.log.length; ui.selected = null;
+    refreshBar(s, ui); refreshInfo(s, ui);
+    toast('계정에 저장된 최신 진행을 불러왔어요.', 'good');
+  });
+}
+
+(window as unknown as { __game: () => GameState }).__game = () => s; // 디버그용
+if (hot?.ready) hot.ready(boot); else boot(hot?.data ?? null);

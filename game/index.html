@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<title>전초기지</title>
+<link rel="artifact-thumbnail" href="thumb.png">
+<meta name="claude:search" content="측면 단면도로 보는 우주 개척 전초기지 생존 경영 게임. 30×30 격자에 땅을 파고 지상과 지하에 시설을 지으며, 알아서 움직이는 주민들이 산소, 전력, 물, 식량을 지켜내도록 돕는다. 개미굴이나 벙커 단면도 같은 화면의 기지 건설 시뮬레이션.">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="theme-color" content="#14121c">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Jua&display=swap">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<canvas id="cv"></canvas>
+
+<header id="top">
+  <div id="res"></div>
+  <div id="clock">
+    <span id="time">1일차 06:00</span>
+    <div id="speed">
+      <button data-speed="0" aria-label="일시정지">⏸</button>
+      <button data-speed="1" aria-label="1배속">▶</button>
+      <button data-speed="2" aria-label="2배속">▶▶</button>
+      <button data-speed="4" aria-label="4배속">▶▶▶</button>
+    </div>
+    <button id="menuBtn" aria-label="메뉴">☰</button>
+  </div>
+</header>
+
+<div id="toasts"></div>
+<aside id="info" hidden></aside>
+
+<div id="confirm" hidden>
+  <span id="confirmText"></span>
+  <button id="confirmOk">설치</button>
+  <button id="confirmNo">취소</button>
+</div>
+
+<nav id="bar">
+  <div id="drawer" hidden></div>
+  <div id="modes">
+    <button data-mode="select" class="on">👆<span>선택</span></button>
+    <button data-mode="dig">⛏️<span>굴착</span></button>
+    <button data-tab="surface">🏕️<span>지상</span></button>
+    <button data-tab="under">🏗️<span>지하</span></button>
+    <button data-tab="research">🔬<span>연구</span></button>
+  </div>
+</nav>
+
+<div id="modal" hidden><div id="modalBox"></div></div>
+
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
