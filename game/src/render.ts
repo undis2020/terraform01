@@ -10,7 +10,7 @@ export interface Camera { x: number; y: number; zoom: number; }
 
 export type Ghost =
   | { kind: 'build'; def: string; row: number; col: number }
-  | { kind: 'rect'; r0: number; c0: number; r1: number; c1: number; remove: boolean }
+  | { kind: 'rect'; r0: number; c0: number; r1: number; c1: number; remove: boolean; fill?: boolean }
   | null;
 
 export interface View {
@@ -438,14 +438,15 @@ function drawGrid(ctx: CanvasRenderingContext2D) {
 
 function drawJobs(ctx: CanvasRenderingContext2D, s: GameState) {
   for (const j of s.jobs) {
-    if (j.kind !== 'dig') continue;
+    if (j.kind !== 'dig' && j.kind !== 'fill') continue;
     const x = j.col * CELL, y = j.row * CELL;
-    ctx.fillStyle = 'rgba(242,212,90,0.25)'; ctx.fillRect(x, y, CELL, CELL);
-    ctx.strokeStyle = 'rgba(242,212,90,0.8)'; ctx.lineWidth = 1;
+    const fill = j.kind === 'fill';
+    ctx.fillStyle = fill ? 'rgba(150,110,90,0.55)' : 'rgba(242,212,90,0.25)'; ctx.fillRect(x, y, CELL, CELL);
+    ctx.strokeStyle = fill ? 'rgba(120,200,255,0.9)' : 'rgba(242,212,90,0.8)'; ctx.lineWidth = 1;
     ctx.beginPath();
     for (let k = -CELL; k < CELL; k += 8) { ctx.moveTo(x + Math.max(0, k), y + Math.max(0, -k)); ctx.lineTo(x + Math.min(CELL, k + CELL), y + Math.min(CELL, CELL - k)); }
     ctx.stroke();
-    if (j.progress > 0) { ctx.fillStyle = '#f2d45a'; ctx.fillRect(x + 3, y + CELL - 6, (CELL - 6) * j.progress, 3); }
+    if (j.progress > 0) { ctx.fillStyle = fill ? '#78c8ff' : '#f2d45a'; ctx.fillRect(x + 3, y + CELL - 6, (CELL - 6) * j.progress, 3); }
   }
 }
 
@@ -453,9 +454,9 @@ function drawGhost(ctx: CanvasRenderingContext2D, s: GameState, g: Ghost) {
   if (!g) return;
   if (g.kind === 'rect') {
     const r0 = Math.min(g.r0, g.r1), r1 = Math.max(g.r0, g.r1), c0 = Math.min(g.c0, g.c1), c1 = Math.max(g.c0, g.c1);
-    ctx.fillStyle = g.remove ? 'rgba(255,90,90,0.25)' : 'rgba(242,212,90,0.25)';
+    ctx.fillStyle = g.remove ? 'rgba(255,90,90,0.25)' : g.fill ? 'rgba(120,200,255,0.25)' : 'rgba(242,212,90,0.25)';
     ctx.fillRect(c0 * CELL, r0 * CELL, (c1 - c0 + 1) * CELL, (r1 - r0 + 1) * CELL);
-    ctx.strokeStyle = g.remove ? '#ff6a6a' : '#f2d45a'; ctx.lineWidth = 2;
+    ctx.strokeStyle = g.remove ? '#ff6a6a' : g.fill ? '#78c8ff' : '#f2d45a'; ctx.lineWidth = 2;
     ctx.strokeRect(c0 * CELL, r0 * CELL, (c1 - c0 + 1) * CELL, (r1 - r0 + 1) * CELL);
     return;
   }

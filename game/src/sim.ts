@@ -1,6 +1,6 @@
 import {
   BASE_CAPACITY, BUILDING_BY_ID, CELL, COLS, DEMOLISH_REFUND, DEPOSIT_BONUS, DIG_HOURS,
-  ELEVATOR_HOURS_PER_CELL, EVENTS, NEEDS, REPAIR_COST, REPAIR_HOURS, RESOURCES,
+  ELEVATOR_HOURS_PER_CELL, EVENTS, FILL_HOURS, NEEDS, REPAIR_COST, REPAIR_HOURS, RESOURCES,
   UNDER_ROWS, WALK_SPEED, type BuildingDef, type ResKey,
 } from './config.js';
 import { bfs, distTo, isElevator, nearestStand, pathTo, standable, type Bfs } from './path.js';
@@ -179,7 +179,7 @@ function nearestPlace(s: GameState, g: Bfs, r: Resident, pick: (b: Building) => 
 }
 
 function jobTargets(s: GameState, j: Job) {
-  if (j.kind === 'dig') return [{ row: j.row, col: j.col }];
+  if (j.kind === 'dig' || j.kind === 'fill') return [{ row: j.row, col: j.col }];
   const b = bById(s, j.building)!;
   const d = defOf(b);
   if (d.zone === 'surface') {
@@ -192,6 +192,7 @@ function jobTargets(s: GameState, j: Job) {
 
 function jobValid(s: GameState, j: Job) {
   if (j.kind === 'dig') return s.cells[j.row][j.col].type === 'rock';
+  if (j.kind === 'fill') return s.cells[j.row][j.col].type === 'dug' && s.cells[j.row][j.col].building == null;
   const b = bById(s, j.building);
   if (!b) return false;
   return j.kind === 'build' ? !b.built : b.broken;
@@ -238,14 +239,15 @@ function think(s: GameState, r: Resident) {
   const offer = (c: Cand) => { if (!best || c.score < best.score) best = c; };
   for (const j of s.jobs) {
     if (j.assignee != null && j.assignee !== r.id) continue;
-    const st = nearestStand(s, g, jobTargets(s, j));
+    const st = nearestStand(s, g, jobTargets(s, j), j.kind === 'fill');
     if (!st) continue;
     const jb = bById(s, j.building);
     const pr = (jb?.priority ?? 1) + (j.kind === 'repair' && jb && defOf(jb).critical ? 2 : 0);
-    const jx = j.kind === 'dig' ? (j.col + 0.5) * CELL : centerX(bById(s, j.building)!.col, defOf(bById(s, j.building)!).w);
+    const jx = j.kind === 'dig' || j.kind === 'fill' ? (j.col + 0.5) * CELL : centerX(bById(s, j.building)!.col, defOf(bById(s, j.building)!).w);
     const x = (st.col + 0.5) * CELL + Math.max(-10, Math.min(10, jx - (st.col + 0.5) * CELL));
     offer({
-      score: st.d - pr * 15 - 5,
+      // 굴착은 위쪽 칸부터: 아래부터 파면 위 칸에 손이 닿지 않게 된다
+      score: st.d - pr * 15 - 5 + (j.kind === 'dig' ? j.row * 2 : 0),
       apply: () => setTask(s, r, { kind: 'job', building: j.building, job: j.id, row: st.row, col: st.col, x, timer: 0, started: false }, g),
     });
   }
@@ -255,8 +257,11 @@ function think(s: GameState, r: Resident) {
     if (b.workers.length >= d.workers && !b.workers.includes(r.id)) continue;
     const sp = spotIn(s, g, b, 0, 1);
     if (!sp) continue;
+    // 만드는 자원이 바닥나고 있으면 그 일터가 먼저
+    const cap = capacities(s);
+    const short = Object.keys(d.produces ?? {}).some(k => s.res[k as ResKey] < Math.max(15, cap[k as ResKey] * 0.35));
     offer({
-      score: sp.d - b.priority * 15,
+      score: sp.d - b.priority * 15 - (short ? 45 : 0),
       apply: () => setTask(s, r, { kind: 'staff', building: b.id, job: null, row: sp.row, col: sp.col, x: sp.x, timer: 0, started: false }, g),
     });
   }
@@ -288,6 +293,16 @@ function move(s: GameState, r: Resident, dt: number) {
   let budget = WALK_SPEED * dt;
   while (r.path.length && budget > 0) {
     const step = r.path[0];
+    if (step.row !== r.row && step.col !== residentCol(r)) {
+      // 계단 한 칸: 옆 칸 경계를 넘는 순간 높이가 바뀐다
+      const tx = (step.col + 0.5) * CELL, dx = tx - r.x;
+      const edge = step.col > residentCol(r) ? step.col * CELL + 0.01 : (step.col + 1) * CELL - 0.01;
+      const toEdge = Math.abs(edge - r.x);
+      r.facing = dx > 0 ? 1 : -1; r.walkPhase += dt * 30;
+      if (toEdge <= budget) { r.x = edge; budget -= toEdge; r.row = step.row; }
+      else { r.x += Math.sign(dx) * budget; budget = 0; }
+      continue;
+    }
     if (step.row !== r.row) {
       if (r.vy === 0) r.vFrom = r.row;
       r.vy += dt / ELEVATOR_HOURS_PER_CELL;
@@ -321,6 +336,16 @@ function doTask(s: GameState, r: Resident, dt: number) {
         r.facing = (j.col + 0.5) * CELL >= r.x ? 1 : -1;
         j.progress += dt * sp / DIG_HOURS(j.row);
         if (j.progress >= 1) finishDig(s, j);
+      } else if (j.kind === 'fill') {
+        r.facing = (j.col + 0.5) * CELL >= r.x ? 1 : -1;
+        // 누가 그 칸에 서 있으면 비켜날 때까지 기다린다
+        const blockers = s.residents.filter(o => o !== r && o.state !== 'dead' && residentCol(o) === j.col && (o.row === j.row || o.row - 1 === j.row));
+        if (blockers.length) {
+          for (const o of blockers) if (o.state === 'idle' || o.state === 'sleeping') { release(s, o); o.thinkIn = 0; o.energy = Math.max(o.energy, NEEDS.sleepBelow + 1); }
+          return;
+        }
+        j.progress += dt * sp / FILL_HOURS;
+        if (j.progress >= 1) finishFill(s, j);
       } else if (j.kind === 'build') {
         const b = bById(s, j.building)!;
         const inRock = defOf(b).zone === 'under' && s.cells[b.row][b.col].type === 'rock';
@@ -440,6 +465,15 @@ function finishDig(s: GameState, j: Job) {
   digCell(s, j.row, j.col);
   removeJob(s, j);
   settle(s);
+}
+
+function finishFill(s: GameState, j: Job) {
+  const c = s.cells[j.row][j.col];
+  c.type = 'rock';
+  c.deposit = null;
+  removeJob(s, j);
+  // 막힌 길로 가던 주민은 다시 길을 찾는다
+  for (const r of s.residents) if (r.path.length) { r.path = []; r.thinkIn = 0; }
 }
 
 function digCell(s: GameState, row: number, col: number) {
@@ -585,13 +619,14 @@ export function canPlace(s: GameState, id: string, row: number, col: number): Ch
     const c = s.cells[row][col];
     if (c.building != null) return no('다른 시설과 겹칩니다');
     if (row === 0 && s.surface[col] != null) return no('위에 지상 시설이 있습니다');
-    if (s.jobs.some(j => j.kind === 'dig' && j.row === row && j.col === col)) return no('굴착 예정인 칸입니다');
+    if (s.jobs.some(j => (j.kind === 'dig' || j.kind === 'fill') && j.row === row && j.col === col)) return no('굴착이나 메우기 예정인 칸입니다');
     return yes; // 암반이면 짓는 동안 함께 파낸다
   }
   for (const p of footprint({ row, col }, d)) {
     const c = s.cells[p.row][p.col];
     if (c.type !== 'dug') return no('먼저 땅을 파야 합니다');
     if (c.building != null) return no('다른 시설과 겹칩니다');
+    if (s.jobs.some(j => j.kind === 'fill' && j.row === p.row && j.col === p.col)) return no('메우기 예정인 칸입니다');
   }
   const below = floorBelow({ row, col }, d);
   for (const p of below) {
@@ -624,13 +659,24 @@ export function canDig(s: GameState, row: number, col: number): Check {
   return yes;
 }
 
-export function toggleDig(s: GameState, row: number, col: number, mode: 'add' | 'remove') {
-  const j = s.jobs.find(j => j.kind === 'dig' && j.row === row && j.col === col);
+export function canFill(s: GameState, row: number, col: number): Check {
+  const c = cellAt(s, row, col);
+  if (!c) return no('지하가 아닙니다');
+  if (c.type !== 'dug') return no('파낸 칸만 메울 수 있습니다');
+  if (c.building != null) return no('시설이 있는 칸입니다');
+  if (s.jobs.some(j => j.row === row && j.col === col && (j.kind === 'fill' || j.kind === 'dig'))) return no('이미 작업 예정인 칸입니다');
+  return yes;
+}
+
+/** 굴착(dig) 또는 메우기(fill) 예약을 넣거나 뺀다 */
+export function toggleCell(s: GameState, kind: 'dig' | 'fill', row: number, col: number, mode: 'add' | 'remove') {
+  const j = s.jobs.find(j => j.kind === kind && j.row === row && j.col === col);
   if (mode === 'remove') { if (j) removeJob(s, j); return; }
-  if (!canDig(s, row, col).ok) return;
-  s.jobs.push({ id: s.nextId++, kind: 'dig', row, col, building: null, progress: 0, assignee: null, paid: true });
+  if (!(kind === 'dig' ? canDig(s, row, col) : canFill(s, row, col)).ok) return;
+  s.jobs.push({ id: s.nextId++, kind, row, col, building: null, progress: 0, assignee: null, paid: true });
   for (const r of s.residents) if (r.task?.kind === 'wander') r.thinkIn = 0;
 }
+export const toggleDig = (s: GameState, row: number, col: number, mode: 'add' | 'remove') => toggleCell(s, 'dig', row, col, mode);
 
 export function demolish(s: GameState, b: Building): Check {
   if (has(b, 'lander')) return no('착륙선은 철거할 수 없습니다');

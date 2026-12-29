@@ -29,7 +29,7 @@ export interface Building {
   starved: string | null;
 }
 
-export type JobKind = 'dig' | 'build' | 'repair';
+export type JobKind = 'dig' | 'fill' | 'build' | 'repair';
 export interface Job {
   id: number;
   kind: JobKind;

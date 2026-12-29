@@ -2,7 +2,7 @@ import { BUILDINGS, BUILDING_BY_ID, NEEDS, RESOURCES, TRAITS, type BuildingDef }
 import { aliveCount, capacities, defOf, demolish, isLocked, unlock } from './sim.js';
 import { bById, day, hour, rById, type Building, type GameState, type Priority, type Resident } from './state.js';
 
-export type Mode = { kind: 'select' } | { kind: 'dig' } | { kind: 'build'; def: string };
+export type Mode = { kind: 'select' } | { kind: 'dig' } | { kind: 'fill' } | { kind: 'build'; def: string };
 
 export interface UiState {
   mode: Mode;
@@ -34,7 +34,10 @@ export function initUi(getS: () => GameState, ui: UiState, hooks: UiHooks) {
     const b = (e.target as HTMLElement).closest('button') as HTMLButtonElement | null;
     if (!b) return;
     if (b.dataset.mode === 'select') { ui.tab = null; hooks.setMode({ kind: 'select' }); }
-    else if (b.dataset.mode === 'dig') { ui.tab = null; hooks.setMode(ui.mode.kind === 'dig' ? { kind: 'select' } : { kind: 'dig' }); }
+    else if (b.dataset.mode === 'dig' || b.dataset.mode === 'fill') {
+      const k = b.dataset.mode;
+      ui.tab = null; hooks.setMode(ui.mode.kind === k ? { kind: 'select' } : { kind: k });
+    }
     else {
       const t = b.dataset.tab as UiState['tab'];
       ui.tab = ui.tab === t ? null : t;
@@ -238,12 +241,13 @@ export const HELP_HTML = `<h2>🚀 전초기지</h2>
 <p>낯선 행성에 내린 개척민 3명이 첫 기지를 세웁니다. 산소가 바닥나기 전에 물과 산소를 만들어야 해요.</p>
 <ul>
 <li><b>⛏️ 굴착</b>: 끌어서 범위를 고르면 주민이 파냅니다. 이미 고른 칸에서 시작하면 취소돼요.</li>
-<li><b>🏗️ 지하 / 🏕️ 지상</b>: 시설을 고르고 놓을 칸을 누르세요. 지하 시설은 바닥 아래가 단단한 암반이어야 합니다.</li>
+<li><b>🧱 메우기</b>: 파낸 칸을 다시 암반으로 채웁니다. 가로로 한 줄 메우면 그 줄이 바닥이 되어 공간을 위아래 층으로 나눌 수 있어요.</li>
+<li><b>🏗️ 지하 / 🏕️ 지상</b>: 시설을 고르면 미리보기가 나옵니다. <b>미리보기를 끌어서</b> 위치를 맞추고 <b>설치</b>를 누르세요. 지하 시설은 바닥 아래가 단단한 암반이어야 합니다.</li>
 <li><b>🛗 승강기</b>는 1칸짜리예요. 세로로 이어 지어야 위아래로 다닐 수 있습니다.</li>
 <li><b>첫 목표</b>: 첫 방 바닥 아래 얼음층(하늘색) 위에 <b>얼음 채굴기</b>를 짓고, 옆에 <b>산소생성기</b>를 지으세요.</li>
 <li>밤에는 태양광이 멈춰요. <b>배터리실</b>로 대비하세요.</li>
 <li>주민은 직접 조종하지 않아요. 시설 정보 창에서 <b>우선순위</b>를 바꿔 일의 순서를 정할 수 있어요.</li>
-<li>화면 이동: 한 손가락으로 끌기 (굴착 중에는 두 손가락). 확대·축소: 두 손가락 벌리기, 마우스 휠.</li>
+<li>화면 이동: 한 손가락으로 끌기 (굴착·메우기 중에는 두 손가락). 확대·축소: 두 손가락 벌리기, 마우스 휠.</li>
 </ul>
 <div class="modal-col"><button class="modal-btn primary" data-close>시작하기</button></div>`;
 

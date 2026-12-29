@@ -252,8 +252,10 @@ export const DEPOSIT_INFO: Record<Deposit, { name: string; color: string }> = {
 };
 
 /** 한 칸 굴착 시간: 깊을수록 오래 걸림 */
-export const DIG_HOURS = (row: number) => 0.7 + row * 0.04;
+export const DIG_HOURS = (row: number) => 0.35 + row * 0.02;
 export const REPAIR_HOURS = 1;
+/** 파낸 칸 한 칸을 다시 메우는 시간 */
+export const FILL_HOURS = 0.35;
 export const REPAIR_COST = 5;
 export const DEMOLISH_REFUND = 0.5;
 

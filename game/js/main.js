@@ -1,8 +1,8 @@
 import { loadAssets } from './assets.js';
-import { BUILDING_BY_ID, CELL, HOURS_PER_SECOND } from './config.js';
+import { BUILDING_BY_ID, CELL, COLS, HOURS_PER_SECOND, UNDER_ROWS } from './config.js';
 import { hitBuilding, hitResident, render, WORLD } from './render.js';
 import { connectCloud, deserialize, loadLocal, saveCloud, saveLocal, serialize, clearLocal } from './save.js';
-import { canPlace, place, step, toggleDig } from './sim.js';
+import { canPlace, place, step, toggleCell } from './sim.js';
 import { day, newGame } from './state.js';
 import { HELP_HTML, initUi, modal, refreshBar, refreshInfo, refreshTop, toast } from './ui.js';
 const hot = window.claude?.hot;
@@ -55,23 +55,44 @@ function setMode(m) {
     document.getElementById('confirm').hidden = true;
     if (m.kind === 'dig')
         toast('끌어서 굴착 범위를 고르세요. 이미 고른 칸에서 시작하면 취소됩니다.');
-    if (m.kind === 'build')
-        toast(`${BUILDING_BY_ID[m.def].name}: 놓을 곳을 누르세요${m.def === 'elevator' ? ' (세로로 끌면 여러 칸)' : ''}. 그만두려면 👆선택`);
+    if (m.kind === 'fill')
+        toast('끌어서 메울 범위를 고르세요. 가로 한 줄을 메우면 층을 나누는 바닥이 됩니다.');
+    if (m.kind === 'build') {
+        if (lastPointer !== 'mouse' && m.def !== 'elevator') {
+            // 터치: 화면 가운데에 미리보기를 띄우고, 끌어서 옮긴 뒤 "설치"로 확정
+            const w = toWorld(innerWidth / 2, innerHeight * 0.5);
+            pending = { def: m.def, ...anchorFor(m.def, w.x, w.y) };
+            ghost = { kind: 'build', ...pending };
+            showConfirm();
+            toast(`${BUILDING_BY_ID[m.def].name}: 미리보기를 끌어서 위치를 맞추고 설치를 누르세요`);
+        }
+        else {
+            toast(`${BUILDING_BY_ID[m.def].name}: 놓을 곳을 누르세요${m.def === 'elevator' ? ' (세로로 끌면 여러 칸)' : ''}. 그만두려면 👆선택`);
+        }
+    }
     refreshBar(s, ui);
 }
 function anchorFor(def, wx, wy) {
     const d = BUILDING_BY_ID[def];
     const col = Math.floor(wx / CELL) - Math.floor((d.w - 1) / 2);
+    return snap(def, Math.floor(wy / CELL) - (d.h - 1), col);
+}
+/** 위치 보정: 지도 안으로, 지상 시설은 지면 위로, 지하 시설은 그 공간의 바닥으로 */
+function snap(def, row, col) {
+    const d = BUILDING_BY_ID[def];
+    col = Math.max(0, Math.min(COLS - d.w, col));
     if (d.zone === 'surface')
         return { row: -d.h, col };
-    // 파낸 공간을 누르면 바닥까지 내려서 놓는다 (방 어디를 눌러도 바닥에 붙음)
-    let bottom = Math.floor(wy / CELL);
-    const cc = Math.floor(wx / CELL);
-    if (d.id !== 'elevator' && s.cells[bottom]?.[cc]?.type === 'dug') {
+    row = Math.max(0, Math.min(UNDER_ROWS - d.h, row));
+    if (d.id === 'elevator')
+        return { row, col };
+    let bottom = row + d.h - 1;
+    const cc = col + Math.floor((d.w - 1) / 2);
+    if (s.cells[bottom]?.[cc]?.type === 'dug') {
         while (s.cells[bottom + 1]?.[cc]?.type === 'dug')
             bottom++;
     }
-    return { row: bottom - (d.h - 1), col };
+    return { row: Math.max(0, bottom - (d.h - 1)), col };
 }
 function tryPlace(def, row, col) {
     const r = place(s, def, row, col);
@@ -107,26 +128,20 @@ function tap(sx, sy, touch) {
     if (ui.mode.kind === 'build') {
         const a = anchorFor(ui.mode.def, w.x, w.y);
         if (touch) {
-            if (pending && pending.row === a.row && pending.col === a.col && canPlace(s, pending.def, a.row, a.col).ok) {
-                if (tryPlace(pending.def, a.row, a.col)) {
-                    pending = null;
-                    ghost = null;
-                }
-            }
-            else {
-                pending = { def: ui.mode.def, ...a };
-                ghost = { kind: 'build', def: ui.mode.def, ...a };
-            }
+            // 터치는 탭으로 미리보기만 옮기고, 설치는 "설치" 버튼으로만 한다 (실수 방지)
+            pending = { def: ui.mode.def, ...a };
+            ghost = { kind: 'build', ...pending };
             showConfirm();
         }
         else
             tryPlace(ui.mode.def, a.row, a.col);
         return;
     }
-    if (ui.mode.kind === 'dig') {
+    if (ui.mode.kind === 'dig' || ui.mode.kind === 'fill') {
+        const kind = ui.mode.kind;
         const row = Math.floor(w.y / CELL), col = Math.floor(w.x / CELL);
-        const planned = s.jobs.some(j => j.kind === 'dig' && j.row === row && j.col === col);
-        toggleDig(s, row, col, planned ? 'remove' : 'add');
+        const planned = s.jobs.some(j => j.kind === kind && j.row === row && j.col === col);
+        toggleCell(s, kind, row, col, planned ? 'remove' : 'add');
         dirty = true;
         return;
     }
@@ -160,17 +175,22 @@ function applyRect(g) {
         dirty = true;
         return;
     }
+    const kind = ui.mode.kind === 'fill' ? 'fill' : 'dig';
     for (let r = r0; r <= r1; r++)
         for (let c = c0; c <= c1; c++)
-            toggleDig(s, r, c, g.remove ? 'remove' : 'add');
+            toggleCell(s, kind, r, c, g.remove ? 'remove' : 'add');
     dirty = true;
 }
 // ───────────────────────── 입력 ─────────────────────────
 const ptrs = new Map();
 let press = null;
+let lastPointer = matchMedia('(pointer: coarse)').matches ? 'touch' : 'mouse';
 let pinch = null;
 cv.addEventListener('pointerdown', e => {
-    cv.setPointerCapture(e.pointerId);
+    try {
+        cv.setPointerCapture(e.pointerId);
+    }
+    catch { /* 일부 환경에서 실패해도 계속 */ }
     ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
     if (ptrs.size === 2) {
         const [a, b] = [...ptrs.values()];
@@ -180,8 +200,18 @@ cv.addEventListener('pointerdown', e => {
             ghost = null;
         return;
     }
-    const painting = ui.mode.kind === 'dig' || (ui.mode.kind === 'build' && ui.mode.def === 'elevator');
+    lastPointer = e.pointerType;
+    const painting = ui.mode.kind === 'dig' || ui.mode.kind === 'fill' || (ui.mode.kind === 'build' && ui.mode.def === 'elevator');
     press = { x: e.clientX, y: e.clientY, moved: false, pan: e.button === 1 || e.button === 2 || !painting, type: e.pointerType };
+    // 미리보기(또는 그 둘레 반 칸)를 잡으면 끌어서 위치를 옮긴다
+    if (pending && ui.mode.kind === 'build' && e.button === 0) {
+        const d = BUILDING_BY_ID[pending.def], w = toWorld(e.clientX, e.clientY), m = CELL * 0.75;
+        const x = pending.col * CELL, y = pending.row * CELL;
+        if (w.x >= x - m && w.x <= x + d.w * CELL + m && w.y >= y - m && w.y <= y + d.h * CELL + m) {
+            press.grab = { ox: w.x - x, oy: w.y - y };
+            press.pan = false;
+        }
+    }
 });
 cv.addEventListener('pointermove', e => {
     const p = ptrs.get(e.pointerId);
@@ -203,7 +233,16 @@ cv.addEventListener('pointermove', e => {
         if (!press.moved && Math.hypot(e.clientX - press.x, e.clientY - press.y) > 6)
             press.moved = true;
         if (press.moved) {
-            if (press.pan) {
+            if (press.grab && pending) {
+                const w = toWorld(e.clientX, e.clientY);
+                const a = snap(pending.def, Math.round((w.y - press.grab.oy) / CELL), Math.round((w.x - press.grab.ox) / CELL));
+                if (a.row !== pending.row || a.col !== pending.col) {
+                    pending = { ...pending, ...a };
+                    ghost = { kind: 'build', ...pending };
+                    showConfirm();
+                }
+            }
+            else if (press.pan) {
                 cam.x -= dx / cam.zoom;
                 cam.y -= dy / cam.zoom;
                 clampCam();
@@ -211,14 +250,15 @@ cv.addEventListener('pointermove', e => {
             else {
                 const a = toWorld(press.x, press.y), b = toWorld(e.clientX, e.clientY);
                 const r0 = Math.floor(a.y / CELL), c0 = Math.floor(a.x / CELL);
-                const remove = ui.mode.kind === 'dig' && s.jobs.some(j => j.kind === 'dig' && j.row === r0 && j.col === c0);
-                ghost = { kind: 'rect', r0, c0, r1: Math.floor(b.y / CELL), c1: Math.floor(b.x / CELL), remove };
+                const mk = ui.mode.kind;
+                const remove = (mk === 'dig' || mk === 'fill') && s.jobs.some(j => j.kind === mk && j.row === r0 && j.col === c0);
+                ghost = { kind: 'rect', r0, c0, r1: Math.floor(b.y / CELL), c1: Math.floor(b.x / CELL), remove, fill: mk === 'fill' };
             }
         }
         p.x = e.clientX;
         p.y = e.clientY;
     }
-    if (!press && e.pointerType === 'mouse' && ui.mode.kind === 'build') {
+    if (!press && !pending && e.pointerType === 'mouse' && ui.mode.kind === 'build') {
         const w = toWorld(e.clientX, e.clientY);
         ghost = { kind: 'build', def: ui.mode.def, ...anchorFor(ui.mode.def, w.x, w.y) };
     }
@@ -233,7 +273,8 @@ const up = (e) => {
     }
     if (!press)
         return;
-    if (!press.moved && e.button !== 2)
+    if (press.grab && press.moved) { /* 미리보기 끌기 끝: 위치 유지, 설치 버튼 대기 */ }
+    else if (!press.moved && e.button !== 2)
         tap(e.clientX, e.clientY, press.type !== 'mouse');
     else if (ghost?.kind === 'rect') {
         applyRect(ghost);
@@ -407,6 +448,7 @@ function boot(data) {
     });
 }
 window.__game = () => s; // 디버그용
+window.__dbg = () => ({ cam, pending });
 if (hot?.ready)
     hot.ready(boot);
 else

@@ -68,6 +68,14 @@ export function bfs(s, row, col) {
             push(r, c - 1);
         if (standable(s, r, c + 1))
             push(r, c + 1);
+        // 한 칸 높이 차이는 걸어서 오르내린다 (계단처럼)
+        if (r >= 0)
+            for (const dc of [-1, 1]) {
+                if (r + 1 < UNDER_ROWS && standable(s, r + 1, c + dc) && !standable(s, r, c + dc))
+                    push(r + 1, c + dc);
+                if (r - 1 >= 0 && standable(s, r - 1, c + dc) && isOpen(s, r - 2, c))
+                    push(r - 1, c + dc);
+            }
         if (r < UNDER_ROWS - 1 && vLink(s, r, c))
             push(r + 1, c);
         if (r > ROW0 && vLink(s, r - 1, c))
@@ -91,14 +99,14 @@ export function pathTo(b, row, col) {
     }
     return out.reverse();
 }
-/** 주민이 (nr, nc)에 서서 손이 닿는 칸인가: 좌우 1칸, 발밑 1칸 ~ 머리 위 1칸 */
-export const inReach = (nr, nc, r, c) => Math.abs(c - nc) <= 1 && r >= nr - 2 && r <= nr + 1;
+/** 주민이 (nr, nc)에 서서 손이 닿는 칸인가: 좌우 1칸, 발밑 1칸 ~ 머리 위 2칸 (공구 길이 포함) */
+export const inReach = (nr, nc, r, c) => Math.abs(c - nc) <= 1 && r >= nr - 3 && r <= nr + 1;
 /** 대상 칸들 중 하나에 손이 닿는, 가장 가까운 설 자리 */
-export function nearestStand(s, b, targets) {
+export function nearestStand(s, b, targets, avoidBody = false) {
     let best = null;
     const seen = new Set();
     for (const t of targets) {
-        for (let nr = t.row - 1; nr <= t.row + 2; nr++) {
+        for (let nr = t.row - 1; nr <= t.row + 3; nr++) {
             for (let nc = t.col - 1; nc <= t.col + 1; nc++) {
                 if (nr < ROW0 || nr >= UNDER_ROWS || nc < 0 || nc >= COLS)
                     continue;
@@ -107,6 +115,9 @@ export function nearestStand(s, b, targets) {
                     continue;
                 seen.add(k);
                 if (!inReach(nr, nc, t.row, t.col))
+                    continue;
+                // 메우기: 자기 몸이 있는 칸(발 칸, 머리 칸)은 메울 수 없다
+                if (avoidBody && targets.some(q => q.col === nc && (q.row === nr || q.row === nr - 1)))
                     continue;
                 const d = b.dist[k];
                 if (d < 0)
